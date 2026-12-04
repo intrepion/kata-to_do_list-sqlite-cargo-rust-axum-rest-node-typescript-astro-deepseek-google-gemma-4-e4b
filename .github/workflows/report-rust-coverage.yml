@@ -1,0 +1,19 @@
+name: Report authored Rust coverage
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install matching compiler and LLVM tools
+        run: rustup toolchain install nightly-2026-11-26 --profile minimal --component llvm-tools-preview
+      - name: Exercise the API and report authored Rust coverage
+        run: python3 .github/coverage/report-rust.py
