@@ -1,34 +1,88 @@
-use uuid::Uuid;
-use chrono::{NaiveDateTime};
+use axum::{
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
+use serde::{Deserialize, Serialize};
+use sqlx::FromRow;
 
-/// The Project entity represents a container for related tasks.
-#[derive(Debug, Clone)]
+#[derive(Debug, Serialize, FromRow)]
 pub struct Project {
-    pub id: Uuid,
+    pub id: String,
     pub title: String,
     pub description: Option<String>,
-    pub created_at: NaiveDateTime,
-    pub updated_at: NaiveDateTime,
+    pub created_at: String,
+    pub updated_at: String,
 }
 
-/// The Task entity represents a single actionable unit of work.
-#[derive(Debug, Clone)]
+#[derive(Debug, Serialize, FromRow)]
 pub struct Task {
-    pub id: Uuid,
-    // Foreign Key linking to the parent Project.
-    pub project_id: Uuid, 
+    pub id: String,
+    pub project_id: String,
     pub title: String,
     pub description: Option<String>,
-    // Domain Status must adhere to the lifecycle defined in CONTEXT.md
-    pub status: TaskStatus, 
-    pub due_date: Option<NaiveDateTime>,
-    pub created_at: NaiveDateTime,
-    pub updated_at: NaiveDateTime,
+    pub status: String,
+    pub due_date: Option<String>,
+    pub resolution_note: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum TaskStatus {
-    Pending,      // To Do: Initial state.
-    InProgress,   // Active work phase.
-    Completed,    // Terminal state, requires resolution_note for finality.
+    Pending,
+    InProgress,
+    Completed,
+}
+
+impl TaskStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "PENDING",
+            Self::InProgress => "IN_PROGRESS",
+            Self::Completed => "COMPLETED",
+        }
+    }
+
+    pub fn permits_from(self, current: &str) -> bool {
+        matches!((current, self), ("PENDING", Self::InProgress) | ("IN_PROGRESS", Self::Completed))
+    }
+}
+
+#[derive(Debug)]
+pub enum ApiError {
+    Invalid(&'static str),
+    NotFound(&'static str),
+    Conflict(&'static str),
+    Database(sqlx::Error),
+}
+
+impl From<sqlx::Error> for ApiError {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Database(error)
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Invalid(message) => (StatusCode::UNPROCESSABLE_ENTITY, message),
+            Self::NotFound(message) => (StatusCode::NOT_FOUND, message),
+            Self::Conflict(message) => (StatusCode::CONFLICT, message),
+            Self::Database(error) => {
+                eprintln!("SQLite operation failed: {error}");
+                (StatusCode::INTERNAL_SERVER_ERROR, "Database operation failed")
+            }
+        }
+        .into_response()
+    }
+}
+
+pub fn required_title(title: &str) -> Result<&str, ApiError> {
+    let title = title.trim();
+    if title.is_empty() {
+        Err(ApiError::Invalid("Title is required"))
+    } else {
+        Ok(title)
+    }
 }

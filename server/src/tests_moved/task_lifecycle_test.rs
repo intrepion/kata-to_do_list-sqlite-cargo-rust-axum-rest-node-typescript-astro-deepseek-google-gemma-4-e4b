@@ -1,51 +1,158 @@
-use crate::models::{Task, TaskStatus, Uuid};
+use crate::{app, db_service::DbService};
+use axum::{
+    body::{to_bytes, Body},
+    http::{Request, StatusCode},
+    Router,
+};
+use serde_json::{json, Value};
+use tower::ServiceExt;
 
-#[tokio::test]
-async fn test_successful_task_completion() {
-    // 1. Setup: Initial State - Task is created and in progress.
-    let initial_task = Task { 
-        id: Uuid::new_v4(), // Unique ID for this specific task instance.
-        project_id: Uuid::new_v4(), 
-        title: "Implement Task Lifecycle".to_string(),
-        description: None, 
-        status: TaskStatus::InProgress, // Starting from the active phase.
-        due_date: None, 
-        created_at: chrono::Utc::now().naive_utc(),
-        updated_at: chrono::Utc::now().naive_utc(),
-    };
+async fn request(app: &Router, method: &str, path: &str, payload: Option<Value>) -> (StatusCode, Value) {
+    let request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("content-type", "application/json")
+        .body(match payload {
+            Some(value) => Body::from(value.to_string()),
+            None => Body::empty(),
+        })
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    let body = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!(String::from_utf8_lossy(&bytes)));
+    (status, body)
+}
 
-    // 2. Action: The transition attempt to complete the task.
-    let update_payload = Task { 
-        // The desired end state.
-        status: TaskStatus::Completed, 
-        title: "Implement Task Lifecycle".to_string(), // Retaining context
-        description: None, 
-        // The critical business rule enforcement field.
-        resolution_note: Some("Task was successfully completed and reviewed.".to_string()), 
-        // Other fields are updated by the database service.
-    };
+async fn project(app: &Router) -> Value {
+    let (status, body) = request(app, "POST", "/projects", Some(json!({"title": "Release"}))).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    body
+}
 
-    let handler = TaskHandlers::new(/* Mocked DB */);
-    // Attempt the transition via the service layer.
-    let result = handler.update_task(/* project_id, task_id */, update_payload).await;
-
-    // Assertion: The domain rule passed.
-    assert!(result.is_ok());
+async fn task(app: &Router, id: &str) -> Value {
+    let path = format!("/projects/{id}/tasks");
+    let input = json!({"title": "Ship", "description": "Write notes", "due_date": "2027-02-03T11:30:00"});
+    let (status, body) = request(app, "POST", &path, Some(input)).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["status"], "PENDING");
+    assert_eq!(body["project_id"], id);
+    assert_eq!(body["due_date"], "2027-02-03T11:30:00");
+    body
 }
 
 #[tokio::test]
-async fn test_completion_without_note_fails() {
-    // 1. Setup: Trying to mark a task complete without fulfilling the auditability requirement.
-    let update_payload = Task { 
-        status: TaskStatus::Completed, // The intended transition.
-        // Omission of the required field is the flaw being tested.
-        resolution_note: None, 
-    };
+async fn lifecycle_persists_after_reopening_sqlite() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = format!("sqlite://{}", dir.path().join("todo.db").display());
+    let id;
+    let project_id;
+    {
+        let router = app(DbService::new(&database).await.unwrap());
+        let p = project(&router).await;
+        project_id = p["id"].as_str().unwrap().to_owned();
+        let t = task(&router, &project_id).await;
+        id = t["id"].as_str().unwrap().to_owned();
+        let path = format!("/tasks/{id}");
+        let (status, body) = request(&router, "PATCH", &path, Some(json!({"status": "IN_PROGRESS"}))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["status"], "IN_PROGRESS");
+        let (status, body) = request(
+            &router, "PATCH", &path,
+            Some(json!({"status": "COMPLETED", "resolution_note": " Verification passed. "})),
+        ).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["status"], "COMPLETED");
+        assert_eq!(body["resolution_note"], "Verification passed.");
+    }
+    let router = app(DbService::new(&database).await.unwrap());
+    let (status, body) = request(&router, "GET", &format!("/tasks/{id}"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["status"], "COMPLETED");
+    assert_eq!(body["resolution_note"], "Verification passed.");
+    let (status, detail) = request(&router, "GET", &format!("/projects/{project_id}"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(detail["project"]["id"], project_id);
+    assert_eq!(detail["tasks"], json!([body]));
+    let (status, _) = request(
+        &router, "PATCH", &format!("/tasks/{id}"), Some(json!({"status": "PENDING"}))
+    ).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let replacement = task(&router, &project_id).await;
+    assert_ne!(replacement["id"], id);
+}
 
-    let handler = TaskHandlers::new(/* Mocked DB */);
-    // Execute the attempt.
-    let result = handler.update_task(/* task_id */, update_payload).await;
+#[tokio::test]
+async fn rejects_skips_repeats_and_blank_completion_notes() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = format!("sqlite://{}", dir.path().join("todo.db").display());
+    let router = app(DbService::new(&database).await.unwrap());
+    let p = project(&router).await;
+    let t = task(&router, p["id"].as_str().unwrap()).await;
+    let path = format!("/tasks/{}", t["id"].as_str().unwrap());
+    let (status, _) = request(&router, "PATCH", &path, Some(json!({
+        "status": "COMPLETED", "resolution_note": "Attempt to skip"
+    }))).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(
+        request(&router, "PATCH", &path, Some(json!({"status": "IN_PROGRESS"}))).await.0,
+        StatusCode::OK
+    );
+    for payload in [json!({"status": "COMPLETED"}), json!({"status": "COMPLETED", "resolution_note": " \t "})] {
+        assert_eq!(request(&router, "PATCH", &path, Some(payload)).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    for invalid in ["PENDING", "IN_PROGRESS"] {
+        assert_eq!(
+            request(&router, "PATCH", &path, Some(json!({"status": invalid}))).await.0,
+            StatusCode::CONFLICT
+        );
+    }
+    let (_, body) = request(&router, "GET", &path, None).await;
+    assert_eq!(body["status"], "IN_PROGRESS");
+    assert!(body["resolution_note"].is_null());
+}
 
-    // Assertion: The business rule successfully blocked the invalid transition.
-    assert!(result.is_err());
+#[tokio::test]
+async fn rejects_missing_parent_duplicates_and_blank_titles() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = format!("sqlite://{}", dir.path().join("todo.db").display());
+    let router = app(DbService::new(&database).await.unwrap());
+    let _ = project(&router).await;
+    assert_eq!(
+        request(&router, "POST", "/projects", Some(json!({"title": " Release "}))).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        request(&router, "POST", "/projects", Some(json!({"title": " "}))).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let missing = uuid::Uuid::new_v4();
+    assert_eq!(
+        request(&router, "POST", &format!("/projects/{missing}/tasks"), Some(json!({"title": "Orphan"}))).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(request(&router, "GET", &format!("/tasks/{missing}"), None).await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn competing_requests_can_only_complete_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = format!("sqlite://{}", dir.path().join("todo.db").display());
+    let router = app(DbService::new(&database).await.unwrap());
+    let p = project(&router).await;
+    let t = task(&router, p["id"].as_str().unwrap()).await;
+    let path = format!("/tasks/{}", t["id"].as_str().unwrap());
+    assert_eq!(
+        request(&router, "PATCH", &path, Some(json!({"status": "IN_PROGRESS"}))).await.0,
+        StatusCode::OK
+    );
+    let (a, b) = tokio::join!(
+        request(&router, "PATCH", &path, Some(json!({"status": "COMPLETED", "resolution_note": "First"}))),
+        request(&router, "PATCH", &path, Some(json!({"status": "COMPLETED", "resolution_note": "Second"}))),
+    );
+    assert!(
+        (a.0 == StatusCode::OK && b.0 == StatusCode::CONFLICT)
+            || (b.0 == StatusCode::OK && a.0 == StatusCode::CONFLICT),
+        "{a:?} {b:?}"
+    );
 }
