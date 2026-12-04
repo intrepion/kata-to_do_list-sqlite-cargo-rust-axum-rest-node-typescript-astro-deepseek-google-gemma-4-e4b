@@ -156,3 +156,32 @@ async fn competing_requests_can_only_complete_once() {
         "{a:?} {b:?}"
     );
 }
+
+#[tokio::test]
+async fn rejects_a_resolution_note_before_completion() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = format!("sqlite://{}", dir.path().join("todo.db").display());
+    let router = app(DbService::new(&database).await.unwrap());
+    let p = project(&router).await;
+    let t = task(&router, p["id"].as_str().unwrap()).await;
+    let path = format!("/tasks/{}", t["id"].as_str().unwrap());
+    let input = json!({"status": "IN_PROGRESS", "resolution_note": "Not done"});
+    assert_eq!(request(&router, "PATCH", &path, Some(input)).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    let (_, unchanged) = request(&router, "GET", &path, None).await;
+    assert_eq!(unchanged["status"], "PENDING");
+    assert!(unchanged["resolution_note"].is_null());
+}
+
+#[tokio::test]
+async fn a_database_error_does_not_expose_sqlite_details() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = format!("sqlite://{}", dir.path().join("todo.db").display());
+    let router = app(DbService::new(&database).await.unwrap());
+
+    // Force a real schema error on this isolated test database, never on app data.
+    let pool = sqlx::SqlitePool::connect(&database).await.unwrap();
+    sqlx::query("DROP TABLE tasks").execute(&pool).await.unwrap();
+    let (status, body) = request(&router, "GET", &format!("/tasks/{}", uuid::Uuid::new_v4()), None).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(body, json!("Database operation failed"));
+}
