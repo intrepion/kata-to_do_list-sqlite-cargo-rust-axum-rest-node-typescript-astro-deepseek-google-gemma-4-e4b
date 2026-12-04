@@ -1,30 +1,36 @@
-use sqlx::PgPool;
-use crate::models::{Project, Task};
+use crate::{
+    db_service::DbService,
+    models::{required_title, ApiError, Project, Task},
+};
+use axum::{extract::{Path, State}, http::StatusCode, Json};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
-// Assume PgPool is used for database connection (matching professional standard)
-pub struct ProjectHandlers {
-    // In a real application, this would hold the database pool reference.
-    db: PgPool, 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateProject {
+    title: String,
+    description: Option<String>,
 }
 
-impl ProjectHandlers {
-    /// Handles the creation of a new project.
-    // POST /projects
-    pub async fn create_project(&self, new_project_data: Project) -> Result<Project, &'static str> {
-        // Transactionally insert into the 'projects' table.
-        // Simulation: Assume insertion successful and returns full object including DB-generated IDs/timestamps.
-        println!("Project created successfully: {}", new_project_data.title); 
-        Ok(new_project_data)
-    }
+#[derive(Serialize)]
+pub struct ProjectDetail {
+    project: Project,
+    tasks: Vec<Task>,
+}
 
-    /// Retrieves a project and all its associated tasks.
-    // GET /projects/{id}
-    pub async fn get_project(&self, project_id: &uuid::Uuid) -> Result<(Project, Vec<Task>), &'static str> {
-        // Simulation: Database join successful.
-        let project = Project { id: *project_id, title: "The ToDo App".to_string(), description: None, created_at: chrono::Utc::now().naive_utc(), updated_at: chrono::Utc::now().naive_utc() };
-        let tasks = vec![ /* Tasks related to project */ ];
-        Ok((project, tasks))
-    }
+pub async fn create_project(
+    State(db): State<DbService>,
+    Json(input): Json<CreateProject>,
+) -> Result<(StatusCode, Json<Project>), ApiError> {
+    let project = db.create_project(required_title(&input.title)?, input.description.as_deref()).await?;
+    Ok((StatusCode::CREATED, Json(project)))
+}
 
-    // ... (PATCH and DELETE methods would follow here)
+pub async fn get_project(
+    State(db): State<DbService>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<ProjectDetail>, ApiError> {
+    let (project, tasks) = db.get_project(id).await?;
+    Ok(Json(ProjectDetail { project, tasks }))
 }
