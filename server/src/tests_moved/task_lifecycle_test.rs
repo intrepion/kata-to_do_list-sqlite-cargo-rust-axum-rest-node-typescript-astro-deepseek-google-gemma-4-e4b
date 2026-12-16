@@ -185,3 +185,80 @@ async fn a_database_error_does_not_expose_sqlite_details() {
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(body, json!("Database operation failed"));
 }
+
+#[tokio::test]
+async fn trims_titles_and_accepts_optional_fields_without_cross_project_leakage() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = format!("sqlite://{}", dir.path().join("todo.db").display());
+    let router = app(DbService::new(&database).await.unwrap());
+    let (status, project) = request(
+        &router, "POST", "/projects",
+        Some(json!({"title": "   Personal   ", "description": "Weekend errands"})),
+    ).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(project["title"], "Personal");
+    assert_eq!(project["description"], "Weekend errands");
+    let project_id = project["id"].as_str().unwrap();
+    let (_, other) = request(&router, "POST", "/projects", Some(json!({"title": "Work"}))).await;
+    let other_id = other["id"].as_str().unwrap();
+    let path = format!("/projects/{project_id}/tasks");
+
+    let (status, blank) = request(&router, "POST", &path, Some(json!({"title": " \t "}))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(blank, json!("Title is required"));
+    let (status, task) = request(&router, "POST", &path, Some(json!({"title": "   Buy milk   "}))).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(task["title"], "Buy milk");
+    assert!(task["description"].is_null());
+    assert!(task["due_date"].is_null());
+    let (_, details) = request(&router,"GET",&format!("/projects/{project_id}"),None).await;
+    assert_eq!(details["tasks"], json!([task]));
+    let (_, other_details) = request(&router,"GET",&format!("/projects/{other_id}"),None).await;
+    assert_eq!(other_details["tasks"], json!([]));
+
+    let missing = uuid::Uuid::new_v4();
+    assert_eq!(
+        request(&router,"GET",&format!("/projects/{missing}"),None).await,
+        (StatusCode::NOT_FOUND, json!("Project not found"))
+    );
+    assert_eq!(
+        request(&router,"PATCH",&format!("/tasks/{missing}"),Some(json!({"status":"IN_PROGRESS"}))).await,
+        (StatusCode::NOT_FOUND, json!("Task not found"))
+    );
+}
+
+#[test]
+fn status_labels_and_transitions_match_the_domain_contract() {
+    use crate::models::TaskStatus::{Completed, InProgress, Pending};
+    let cases = [
+        (Pending, "PENDING"),
+        (InProgress, "IN_PROGRESS"),
+        (Completed, "COMPLETED"),
+    ];
+    for (target, expected_label) in cases {
+        assert_eq!(target.as_str(), expected_label);
+        for (current, source_label) in cases {
+            assert_eq!(
+                target.permits_from(source_label),
+                matches!((current, target), (Pending, InProgress) | (InProgress, Completed))
+            );
+        }
+        assert!(!target.permits_from("UNKNOWN"));
+    }
+}
+
+#[tokio::test]
+async fn unexpected_project_write_failure_is_not_mistaken_for_a_duplicate_title() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = format!("sqlite://{}", dir.path().join("todo.db").display());
+    let router = app(DbService::new(&database).await.unwrap());
+    let pool = sqlx::SqlitePool::connect(&database).await.unwrap();
+    // Force a write rejection in this isolated database, not the uniqueness constraint.
+    sqlx::query("CREATE TRIGGER unavailable_projects BEFORE INSERT ON projects
+                  BEGIN SELECT RAISE(ABORT, 'test database deliberately unavailable'); END")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let response = request(&router, "POST", "/projects", Some(json!({"title": "New project"}))).await;
+    assert_eq!(response, (StatusCode::INTERNAL_SERVER_ERROR, json!("Database operation failed")));
+}
