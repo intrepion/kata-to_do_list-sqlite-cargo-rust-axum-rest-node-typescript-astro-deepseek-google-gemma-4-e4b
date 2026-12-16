@@ -81,6 +81,20 @@ def smoke(executable, work, env):
                              text=True, capture_output=True, timeout=12)
     if invalid.returncode != 1 or "AddrParseError" not in invalid.stderr:
         raise RuntimeError("Invalid bind address was not rejected")
+    unset_database = dict(db_env, BIND_ADDR="invalid")
+    unset_database.pop("DATABASE_URL")
+    default_database = subprocess.run([executable], cwd=work, env=unset_database,
+                                      text=True, capture_output=True, timeout=12)
+    if default_database.returncode != 1 or "AddrParseError" not in default_database.stderr:
+        raise RuntimeError("Invalid bind address was not rejected with the default database")
+
+    no_default_port = dict(db_env, DATABASE_URL=f"sqlite://{work / 'missing' / 'todo.db'}")
+    no_default_port.pop("BIND_ADDR")
+    failed_database = subprocess.run([executable], cwd=work, env=no_default_port,
+                                     text=True, capture_output=True, timeout=12)
+    if failed_database.returncode != 1 or "unable to open database file" not in failed_database.stderr.lower():
+        raise RuntimeError("Unavailable database path should fail before binding a listener")
+
     with socket.socket() as blocker:
         blocker.bind(("127.0.0.1", 0))
         blocker.listen()
